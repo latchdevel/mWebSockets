@@ -117,7 +117,16 @@ WebSocket *WebSocketServer::_getWebSocket(NetClient &client) const {
 bool WebSocketServer::_handleRequest(
   NetClient &client, char selectedProtocol[]) {
 #if NETWORK_CONTROLLER == NETWORK_CONTROLLER_WIFI
+  uint32_t kHandshakeTimeoutMs = 2000; // 2-second timeout limit
+  uint32_t startTime = millis();
+
   while (!client.available()) {
+    // Exit if the client disconnects or the timeout expires
+    if (!client.connected() || (millis() - startTime >= kHandshakeTimeoutMs)) {
+      __debugOutput(F("Timeout or client disconnected"));
+      client.stop(); // Release the socket
+      return false;
+    }
     delay(10);
     __debugOutput(F("."));
   }
