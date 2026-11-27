@@ -59,10 +59,13 @@ void WebSocketServer::listen() {
             char selectedProtocol[MAX_PROTOCOL_LEN]{};
             if (_handleRequest(client, selectedProtocol)) {
               ws = new WebSocket{client, *selectedProtocol ? selectedProtocol : nullptr};
-              if (!ws) {
+              if (!clientRequestFailed && !ws) {
                 // Heap exhausted: reject cleanly and release the TCP socket
-                _rejectRequest(client, WebSocketError::SERVICE_UNAVAILABLE);
-                client.stop();
+                if (client.connected()) {
+                  // Server is full: only send 503 if the client is still connected
+                  _rejectRequest(client, WebSocketError::SERVICE_UNAVAILABLE);
+                  client.stop();
+                }
                 clientRequestFailed = true;
                 break;
               }
