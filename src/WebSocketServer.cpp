@@ -249,10 +249,37 @@ bool WebSocketServer::_handleRequest(
 
           else if (strcasecmp_P(header, (PGM_P)F("Sec-WebSocket-Protocol")) ==
                    0) {
-            for (byte i = 0; rest != nullptr; ++i) {
-              if (*protocols) strcat(protocols, ",");
-              const auto pch = strtok_r(rest, ",", &rest);
-              strcat(protocols, pch + 1); // Skip leading whitespace
+            size_t protoLen = strlen(protocols);
+
+            while (rest != nullptr) {
+              const char *pch = strtok_r(rest, ",", &rest);
+              if (!pch) {
+                break; // No more tokens available
+              }
+
+              // Safely skip any leading whitespace (0 or more spaces/tabs)
+              while (*pch == ' ' || *pch == '\t') {
+                ++pch;
+              }
+
+              const size_t tokenLen = strlen(pch);
+              if (tokenLen == 0) {
+                continue; // Skip empty protocol entries
+              }
+
+              // Calculate required space: comma separator (if not first) + token + '\0'
+              const size_t sepLen = (protoLen > 0) ? 1 : 0;
+              if (protoLen + sepLen + tokenLen >= sizeof(protocols)) {
+                _rejectRequest(client, WebSocketError::BAD_REQUEST);
+                return false;
+              }
+
+              if (sepLen > 0) {
+                protocols[protoLen++] = ',';
+              }
+
+              memcpy(protocols + protoLen, pch, tokenLen + 1);
+              protoLen += tokenLen;
             }
           }
 
