@@ -56,10 +56,18 @@ void WebSocketServer::listen() {
         for (uint8_t i = 0; i < m_maxConnections; ++i) {
           auto &it = m_sockets[i];
           if (!it) {
-            char selectedProtocol[32]{};
+            char selectedProtocol[MAX_PROTOCOL_LEN]{};
             if (_handleRequest(client, selectedProtocol)) {
-              ws = it = new WebSocket{
-                client, *selectedProtocol ? selectedProtocol : nullptr};
+              ws = new WebSocket{client, *selectedProtocol ? selectedProtocol : nullptr};
+              if (!ws) {
+                // Heap exhausted: reject cleanly and release the TCP socket
+                _rejectRequest(client, WebSocketError::SERVICE_UNAVAILABLE);
+                client.stop();
+                clientRequestFailed = true;
+                break;
+              }
+
+              it = ws;
               if (_onConnection) _onConnection(*ws);
             } else {
               clientRequestFailed = true;
@@ -67,9 +75,11 @@ void WebSocketServer::listen() {
             break;
           }
         }
+
         if (!clientRequestFailed && !ws) {
-          // Server is full
+          // Server is full: send 503 and ensure TCP connection is closed
           _rejectRequest(client, WebSocketError::SERVICE_UNAVAILABLE);
+          client.stop();
         }
       }
     }
@@ -318,7 +328,7 @@ bool WebSocketServer::_handleRequest(
 
             if (chosen) {
               const size_t chosenLen = strlen(chosen);
-              if (chosenLen >= sizeof(selectedProtocol)) {
+              if (chosenLen >= MAX_PROTOCOL_LEN) {
                 _rejectRequest(client, WebSocketError::BAD_REQUEST);
                 return false;
               }
