@@ -490,8 +490,17 @@ void WebSocketServer::_cleanDeadConnections() {
   for (uint8_t i = 0; i < m_maxConnections; ++i) {
     auto &it = m_sockets[i];
     if (it && !it->isAlive()) {
-      delete it;
+      // Detach pointer first to prevent re-entrancy or double-free inside callback
+      WebSocket *deadSocket = it;
       it = nullptr;
+
+      // Notify application before destroying the object so metadata remains readable
+      if (deadSocket->_onClose) {
+        deadSocket->_onClose(*deadSocket, WebSocket::CloseCode::ABNORMAL_CLOSURE, nullptr, 0);
+      }
+
+      // Destroy object (triggers destructor to release underlying TCP socket)
+      delete deadSocket;
     }
   }
 }
