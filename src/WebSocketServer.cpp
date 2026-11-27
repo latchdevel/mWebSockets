@@ -148,10 +148,19 @@ bool WebSocketServer::_handleRequest(
   byte counter{0};
 
   while ((bite = client.read()) != -1) {
-    buffer[counter++] = bite;
+    // Reject oversized header lines immediately (Fail-Fast)
+    if (counter >= sizeof(buffer) - 1) {
+      _rejectRequest(client, WebSocketError::BAD_REQUEST);
+      return false;
+    }
+
+    buffer[counter++] = static_cast<char>(bite);
 
     if (bite == '\n') {
-      const auto lineBreakPos = static_cast<uint8_t>(strcspn(buffer, "\r\n"));
+      // Guarantee null-termination before calling C-string functions
+      buffer[counter] = '\0';
+
+      const size_t lineBreakPos = strcspn(buffer, "\r\n");
       buffer[lineBreakPos] = '\0';
 #ifdef _DUMP_HANDSHAKE
       printf(F("[Line #%u] %s\n"), currentLine, buffer);
@@ -278,6 +287,13 @@ bool WebSocketServer::_handleRequest(
 
       memset(buffer, '\0', sizeof(buffer));
       counter = 0;
+
+      // Prevent uint8_t wrap-around (Header Smuggling via empty lines)
+      if (currentLine == UINT8_MAX) {
+        _rejectRequest(client, WebSocketError::BAD_REQUEST);
+        return false;
+      }
+
       ++currentLine;
     }
   }
