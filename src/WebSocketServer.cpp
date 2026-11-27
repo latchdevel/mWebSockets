@@ -311,9 +311,21 @@ bool WebSocketServer::_handleRequest(
 
           selectedProtocol[0] = '\0';
           if (*protocols) {
-            strcpy(selectedProtocol, _protocolHandler
-                                       ? _protocolHandler(protocols)
-                                       : strtok_r(protocols, ",", &rest));
+            char *protocolRest = nullptr;
+            const char *chosen = _protocolHandler
+                                  ? _protocolHandler(protocols)
+                                  : strtok_r(protocols, ",", &protocolRest);
+
+            if (chosen) {
+              const size_t chosenLen = strlen(chosen);
+              if (chosenLen >= sizeof(selectedProtocol)) {
+                _rejectRequest(client, WebSocketError::BAD_REQUEST);
+                return false;
+              }
+
+              // Safe copy: pointer is non-null and length fits within destination buffer
+              memcpy(selectedProtocol, chosen, chosenLen + 1);
+            }
           }
           _acceptRequest(client, secKey, selectedProtocol);
           return true;
