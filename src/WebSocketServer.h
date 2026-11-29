@@ -104,6 +104,8 @@ private:
   void _cleanDeadConnections();
   /** @endcond */
 private:
+  static constexpr size_t MAX_PROTOCOL_LEN = 32;
+
   NetServer m_server;
   WebSocket **m_sockets{nullptr};  
   uint8_t m_maxConnections{0};

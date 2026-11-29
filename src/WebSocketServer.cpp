@@ -56,10 +56,21 @@ void WebSocketServer::listen() {
         for (uint8_t i = 0; i < m_maxConnections; ++i) {
           auto &it = m_sockets[i];
           if (!it) {
-            char selectedProtocol[32]{};
+            char selectedProtocol[MAX_PROTOCOL_LEN]{};
             if (_handleRequest(client, selectedProtocol)) {
-              ws = it = new WebSocket{
-                client, *selectedProtocol ? selectedProtocol : nullptr};
+              ws = new WebSocket{client, *selectedProtocol ? selectedProtocol : nullptr};
+              if (!clientRequestFailed && !ws) {
+                // Heap exhausted: reject cleanly and release the TCP socket
+                if (client.connected()) {
+                  // Server is full: only send 503 if the client is still connected
+                  _rejectRequest(client, WebSocketError::SERVICE_UNAVAILABLE);
+                  client.stop();
+                }
+                clientRequestFailed = true;
+                break;
+              }
+
+              it = ws;
               if (_onConnection) _onConnection(*ws);
             } else {
               clientRequestFailed = true;
@@ -67,9 +78,11 @@ void WebSocketServer::listen() {
             break;
           }
         }
+
         if (!clientRequestFailed && !ws) {
-          // Server is full
+          // Server is full: send 503 and ensure TCP connection is closed
           _rejectRequest(client, WebSocketError::SERVICE_UNAVAILABLE);
+          client.stop();
         }
       }
     }
@@ -117,7 +130,16 @@ WebSocket *WebSocketServer::_getWebSocket(NetClient &client) const {
 bool WebSocketServer::_handleRequest(
   NetClient &client, char selectedProtocol[]) {
 #if NETWORK_CONTROLLER == NETWORK_CONTROLLER_WIFI
+  uint32_t kHandshakeTimeoutMs = 2000; // 2-second timeout limit
+  uint32_t startTime = millis();
+
   while (!client.available()) {
+    // Exit if the client disconnects or the timeout expires
+    if (!client.connected() || (millis() - startTime >= kHandshakeTimeoutMs)) {
+      __debugOutput(F("Timeout or client disconnected"));
+      client.stop(); // Release the socket
+      return false;
+    }
     delay(10);
     __debugOutput(F("."));
   }
@@ -139,10 +161,19 @@ bool WebSocketServer::_handleRequest(
   byte counter{0};
 
   while ((bite = client.read()) != -1) {
-    buffer[counter++] = bite;
+    // Reject oversized header lines immediately (Fail-Fast)
+    if (counter >= sizeof(buffer) - 1) {
+      _rejectRequest(client, WebSocketError::BAD_REQUEST);
+      return false;
+    }
+
+    buffer[counter++] = static_cast<char>(bite);
 
     if (bite == '\n') {
-      const auto lineBreakPos = static_cast<uint8_t>(strcspn(buffer, "\r\n"));
+      // Guarantee null-termination before calling C-string functions
+      buffer[counter] = '\0';
+
+      const size_t lineBreakPos = strcspn(buffer, "\r\n");
       buffer[lineBreakPos] = '\0';
 #ifdef _DUMP_HANDSHAKE
       printf(F("[Line #%u] %s\n"), currentLine, buffer);
@@ -162,6 +193,10 @@ bool WebSocketServer::_handleRequest(
       } else {
         if (lineBreakPos > 0) {
           auto header = strtok_r(rest, ":", &rest);
+          if (!header || !rest) {
+            _rejectRequest(client, WebSocketError::BAD_REQUEST);
+            return false;
+          }
           char *value{nullptr};
 
           //
@@ -200,7 +235,17 @@ bool WebSocketServer::_handleRequest(
 
           else if (strcasecmp_P(header, (PGM_P)F("Sec-WebSocket-Key")) == 0) {
             value = strtok_r(rest, " ", &rest);
-            if (value) strcpy(secKey, value);
+            if (!value) {
+              _rejectRequest(client, WebSocketError::BAD_REQUEST);
+              return false;
+            }
+            const size_t valueLen = strlen(value);
+            if (valueLen == 0 || valueLen >= sizeof(secKey)) {
+              _rejectRequest(client, WebSocketError::BAD_REQUEST);
+              return false;
+            }
+            // Safe copy: value is guaranteed non-null and within bounds
+            memcpy(secKey, value, valueLen + 1);
           }
 
           //
@@ -223,10 +268,37 @@ bool WebSocketServer::_handleRequest(
 
           else if (strcasecmp_P(header, (PGM_P)F("Sec-WebSocket-Protocol")) ==
                    0) {
-            for (byte i = 0; rest != nullptr; ++i) {
-              if (*protocols) strcat(protocols, ",");
-              const auto pch = strtok_r(rest, ",", &rest);
-              strcat(protocols, pch + 1); // Skip leading whitespace
+            size_t protoLen = strlen(protocols);
+
+            while (rest != nullptr) {
+              const char *pch = strtok_r(rest, ",", &rest);
+              if (!pch) {
+                break; // No more tokens available
+              }
+
+              // Safely skip any leading whitespace (0 or more spaces/tabs)
+              while (*pch == ' ' || *pch == '\t') {
+                ++pch;
+              }
+
+              const size_t tokenLen = strlen(pch);
+              if (tokenLen == 0) {
+                continue; // Skip empty protocol entries
+              }
+
+              // Calculate required space: comma separator (if not first) + token + '\0'
+              const size_t sepLen = (protoLen > 0) ? 1 : 0;
+              if (protoLen + sepLen + tokenLen >= sizeof(protocols)) {
+                _rejectRequest(client, WebSocketError::BAD_REQUEST);
+                return false;
+              }
+
+              if (sepLen > 0) {
+                protocols[protoLen++] = ',';
+              }
+
+              memcpy(protocols + protoLen, pch, tokenLen + 1);
+              protoLen += tokenLen;
             }
           }
 
@@ -258,9 +330,21 @@ bool WebSocketServer::_handleRequest(
 
           selectedProtocol[0] = '\0';
           if (*protocols) {
-            strcpy(selectedProtocol, _protocolHandler
-                                       ? _protocolHandler(protocols)
-                                       : strtok_r(protocols, ",", &rest));
+            char *protocolRest = nullptr;
+            const char *chosen = _protocolHandler
+                                  ? _protocolHandler(protocols)
+                                  : strtok_r(protocols, ",", &protocolRest);
+
+            if (chosen) {
+              const size_t chosenLen = strlen(chosen);
+              if (chosenLen >= MAX_PROTOCOL_LEN) {
+                _rejectRequest(client, WebSocketError::BAD_REQUEST);
+                return false;
+              }
+
+              // Safe copy: pointer is non-null and length fits within destination buffer
+              memcpy(selectedProtocol, chosen, chosenLen + 1);
+            }
           }
           _acceptRequest(client, secKey, selectedProtocol);
           return true;
@@ -269,6 +353,13 @@ bool WebSocketServer::_handleRequest(
 
       memset(buffer, '\0', sizeof(buffer));
       counter = 0;
+
+      // Prevent uint8_t wrap-around (Header Smuggling via empty lines)
+      if (currentLine == UINT8_MAX) {
+        _rejectRequest(client, WebSocketError::BAD_REQUEST);
+        return false;
+      }
+
       ++currentLine;
     }
   }
@@ -278,30 +369,38 @@ bool WebSocketServer::_handleRequest(
 }
 bool WebSocketServer::_isValidGET(char *line) {
   char *rest{line};
-  for (byte i = 0; rest != nullptr; ++i) {
-    const auto pch = strtok_r(rest, " ", &rest);
-    switch (i) {
-    case 0: {
+  byte tokenCount{0};
+
+  while (rest != nullptr) {
+    const char *pch = strtok_r(rest, " ", &rest);
+    if (!pch) {
+      break; // Ignore trailing spaces safely without passing nullptr to strcmp_P
+    }
+
+    switch (tokenCount) {
+    case 0:
       if (strcmp_P(pch, (PGM_P)F("GET")) != 0) {
         return false;
       }
       break;
-    }
-    case 1: {
-      break; // path doesn't matter ...
-    }
-    case 2: {
+    case 1:
+      // Path doesn't matter, as long as it is non-empty (guaranteed by strtok_r)
+      break;
+    case 2:
       if (strcmp_P(pch, (PGM_P)F("HTTP/1.1")) != 0) {
         return false;
       }
       break;
-    }
     default:
+      // Reject extra unexpected tokens
       return false;
     }
+
+    ++tokenCount;
   }
 
-  return true;
+  // Must contain exactly 3 tokens: "GET", "<path>", "HTTP/1.1"
+  return tokenCount == 3;
 }
 bool WebSocketServer::_isValidUpgrade(const char *value) {
   return strcasecmp_P(value, (PGM_P)F("websocket")) == 0;
@@ -310,10 +409,9 @@ bool WebSocketServer::_isValidConnection(char *value) {
   char *rest{value};
   char *item{nullptr};
 
-  // Firefox sends: "Connection: keep-alive, Upgrade"
-  // simple "includes" check:
-  while ((item = strtok_r(rest, ",", &rest))) {
-    if (strstr_P(item, (PGM_P)F("Upgrade")) != nullptr) {
+  // Support comma and whitespace separated tokens (case-insensitive per RFC 6455)
+  while ((item = strtok_r(rest, " ,\t", &rest))) {
+    if (strcasecmp_P(item, (PGM_P)F("Upgrade")) == 0) {
       return true;
     }
   }
@@ -405,8 +503,17 @@ void WebSocketServer::_cleanDeadConnections() {
   for (uint8_t i = 0; i < m_maxConnections; ++i) {
     auto &it = m_sockets[i];
     if (it && !it->isAlive()) {
-      delete it;
+      // Detach pointer first to prevent re-entrancy or double-free inside callback
+      WebSocket *deadSocket = it;
       it = nullptr;
+
+      // Notify application before destroying the object so metadata remains readable
+      if (deadSocket->_onClose) {
+        deadSocket->_onClose(*deadSocket, WebSocket::CloseCode::ABNORMAL_CLOSURE, nullptr, 0);
+      }
+
+      // Destroy object (triggers destructor to release underlying TCP socket)
+      delete deadSocket;
     }
   }
 }

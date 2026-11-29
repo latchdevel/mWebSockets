@@ -139,16 +139,26 @@ bool WebSocketClient::_readResponse(const char *secKey) {
   uint8_t flags{0};
 
   int32_t bite{-1};
-  byte currentLine{0};
-  byte counter{0};
+  uint8_t currentLine{0};
+  uint8_t counter{0};
 
   char buffer[128]{};
 
   while ((bite = _read()) != -1) {
-    buffer[counter++] = bite;
+    // 1. Fail-fast on oversized header lines to prevent stack-buffer overflow
+    if (counter >= sizeof(buffer) - 1) {
+      __debugOutput(F("Error during WebSocket handshake: Header line too long\n"));
+      _TRIGGER_ERROR(WebSocketError::BAD_REQUEST);
+      return false;
+    }
+
+    buffer[counter++] = static_cast<char>(bite);
 
     if (bite == '\n') {
-      uint8_t lineBreakPos = strcspn(buffer, "\r\n");
+      // Ensure strict null-termination before C-string operations
+      buffer[counter] = '\0';
+
+      const size_t lineBreakPos = strcspn(buffer, "\r\n");
       buffer[lineBreakPos] = '\0';
 
 #ifdef _DUMP_HANDSHAKE
@@ -168,17 +178,22 @@ bool WebSocketClient::_readResponse(const char *secKey) {
           char *value{nullptr};
 
           char *header{strtok_r(rest, ":", &rest)};
+          if (!header || !rest) {
+            // Malformed header line without field name (e.g. ": value")
+            _TRIGGER_ERROR(WebSocketError::BAD_REQUEST);
+            return false;
+          }
 
           //
           // [2] Upgrade header:
           //
 
           if (strcasecmp_P(header, (PGM_P)F("Upgrade")) == 0) {
-            value = strtok_r(rest, " ", &rest);
+            value = strtok_r(rest, " \t", &rest);
             if (!value || (strcasecmp_P(value, (PGM_P)F("websocket")) != 0)) {
               __debugOutput(F("Error during WebSocket handshake: 'Upgrade' "
                               "header value is not 'websocket': %s\n"),
-                value);
+                value ? value : "(null)");
               _TRIGGER_ERROR(WebSocketError::UPGRADE_REQUIRED);
               return false;
             }
@@ -191,12 +206,19 @@ bool WebSocketClient::_readResponse(const char *secKey) {
           //
 
           else if (strcasecmp_P(header, (PGM_P)F("Connection")) == 0) {
-            value = strtok_r(rest, " ", &rest);
-            if (!value || (strcasecmp_P(value, (PGM_P)F("Upgrade")) != 0)) {
+            // Support comma/space separated tokens (e.g. "keep-alive, Upgrade")
+            bool hasUpgrade = false;
+            while ((value = strtok_r(rest, " ,\t", &rest)) != nullptr) {
+              if (strcasecmp_P(value, (PGM_P)F("Upgrade")) == 0) {
+                hasUpgrade = true;
+                break;
+              }
+            }
+
+            if (!hasUpgrade) {
               __debugOutput(
                 F("Error during WebSocket handshake: 'Connection' header "
-                  "value is not 'Upgrade': %s\n"),
-                value);
+                  "does not contain 'Upgrade'\n"));
               _TRIGGER_ERROR(WebSocketError::UPGRADE_REQUIRED);
               return false;
             }
@@ -210,7 +232,7 @@ bool WebSocketClient::_readResponse(const char *secKey) {
 
           else if (strcasecmp_P(header, (PGM_P)F("Sec-WebSocket-Accept")) ==
                    0) {
-            value = strtok_r(rest, " ", &rest);
+            value = strtok_r(rest, " \t", &rest);
 
             char encodedKey[29]{};
             encodeSecKey(secKey, encodedKey);
@@ -230,9 +252,26 @@ bool WebSocketClient::_readResponse(const char *secKey) {
 
           else if (strcasecmp_P(header, (PGM_P)F("Sec-WebSocket-Protocol")) ==
                    0) {
-            value = strtok_r(rest, " ", &rest);
-            m_protocol = new char[strlen(value) + 1]{};
-            strcpy(m_protocol, value);
+            value = strtok_r(rest, " \t", &rest);
+            if (!value) {
+              _TRIGGER_ERROR(WebSocketError::BAD_REQUEST);
+              return false;
+            }
+
+            const size_t valLen = strlen(value);
+            if (valLen >= 32) { // Enforce reasonable protocol length bound
+              _TRIGGER_ERROR(WebSocketError::BAD_REQUEST);
+              return false;
+            }
+
+            delete[] m_protocol; // Prevent memory leak on duplicate headers
+            m_protocol = new char[valLen + 1]{};
+            if (!m_protocol) {
+              _TRIGGER_ERROR(WebSocketError::BAD_REQUEST);
+              return false;
+            }
+
+            memcpy(m_protocol, value, valLen + 1);
           }
 
           else {
@@ -250,6 +289,12 @@ bool WebSocketClient::_readResponse(const char *secKey) {
 
       memset(buffer, '\0', sizeof(buffer));
       counter = 0;
+
+      // Prevent uint8_t wrap-around on excessive header lines
+      if (currentLine == UINT8_MAX) {
+        _TRIGGER_ERROR(WebSocketError::BAD_REQUEST);
+        return false;
+      }
       ++currentLine;
     }
   }
