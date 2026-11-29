@@ -409,10 +409,9 @@ bool WebSocketServer::_isValidConnection(char *value) {
   char *rest{value};
   char *item{nullptr};
 
-  // Firefox sends: "Connection: keep-alive, Upgrade"
-  // simple "includes" check:
-  while ((item = strtok_r(rest, ",", &rest))) {
-    if (strstr_P(item, (PGM_P)F("Upgrade")) != nullptr) {
+  // Support comma and whitespace separated tokens (case-insensitive per RFC 6455)
+  while ((item = strtok_r(rest, " ,\t", &rest))) {
+    if (strcasecmp_P(item, (PGM_P)F("Upgrade")) == 0) {
       return true;
     }
   }
