@@ -369,30 +369,38 @@ bool WebSocketServer::_handleRequest(
 }
 bool WebSocketServer::_isValidGET(char *line) {
   char *rest{line};
-  for (byte i = 0; rest != nullptr; ++i) {
-    const auto pch = strtok_r(rest, " ", &rest);
-    switch (i) {
-    case 0: {
+  byte tokenCount{0};
+
+  while (rest != nullptr) {
+    const char *pch = strtok_r(rest, " ", &rest);
+    if (!pch) {
+      break; // Ignore trailing spaces safely without passing nullptr to strcmp_P
+    }
+
+    switch (tokenCount) {
+    case 0:
       if (strcmp_P(pch, (PGM_P)F("GET")) != 0) {
         return false;
       }
       break;
-    }
-    case 1: {
-      break; // path doesn't matter ...
-    }
-    case 2: {
+    case 1:
+      // Path doesn't matter, as long as it is non-empty (guaranteed by strtok_r)
+      break;
+    case 2:
       if (strcmp_P(pch, (PGM_P)F("HTTP/1.1")) != 0) {
         return false;
       }
       break;
-    }
     default:
+      // Reject extra unexpected tokens
       return false;
     }
+
+    ++tokenCount;
   }
 
-  return true;
+  // Must contain exactly 3 tokens: "GET", "<path>", "HTTP/1.1"
+  return tokenCount == 3;
 }
 bool WebSocketServer::_isValidUpgrade(const char *value) {
   return strcasecmp_P(value, (PGM_P)F("websocket")) == 0;
