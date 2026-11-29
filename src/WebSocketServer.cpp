@@ -193,6 +193,10 @@ bool WebSocketServer::_handleRequest(
       } else {
         if (lineBreakPos > 0) {
           auto header = strtok_r(rest, ":", &rest);
+          if (!header || !rest) {
+            _rejectRequest(client, WebSocketError::BAD_REQUEST);
+            return false;
+          }
           char *value{nullptr};
 
           //
@@ -231,15 +235,17 @@ bool WebSocketServer::_handleRequest(
 
           else if (strcasecmp_P(header, (PGM_P)F("Sec-WebSocket-Key")) == 0) {
             value = strtok_r(rest, " ", &rest);
-            if (value) {
-              const size_t valueLen = strlen(value);
-              if (valueLen == 0 || valueLen >= sizeof(secKey)) {
-                _rejectRequest(client, WebSocketError::BAD_REQUEST);
-                return false;
-              }
-              // Safe copy: value is guaranteed non-null and within bounds
-              memcpy(secKey, value, valueLen + 1);
+            if (!value) {
+              _rejectRequest(client, WebSocketError::BAD_REQUEST);
+              return false;
             }
+            const size_t valueLen = strlen(value);
+            if (valueLen == 0 || valueLen >= sizeof(secKey)) {
+              _rejectRequest(client, WebSocketError::BAD_REQUEST);
+              return false;
+            }
+            // Safe copy: value is guaranteed non-null and within bounds
+            memcpy(secKey, value, valueLen + 1);
           }
 
           //
